@@ -12,8 +12,18 @@ import (
 type Dependency struct {
 	// Name is the package name as declared in the manifest.
 	Name string
-	// Version is the declared version string.
+	// Version is the exact version in use, or empty when the manifest only
+	// declares a range: the floor of a range is not the installed version.
 	Version string
+	// Constraint is the requirement a manifest declares when it is not one
+	// exact version, such as "^5.0.0" or "workspace:*".
+	Constraint string
+	// Locked marks a dependency read from a lock file, whose version is the
+	// one the package manager resolved.
+	Locked bool
+	// Local marks a package that belongs to the project itself, such as a
+	// workspace member. It has no public advisories to match.
+	Local bool
 	// Ecosystem is the package ecosystem: "go", "cargo", "npm", "pypi", "nuget", "vcpkg", "conan".
 	Ecosystem string
 	// PURL is the Package URL (https://github.com/package-url/purl-spec).
@@ -28,8 +38,17 @@ type Dependency struct {
 }
 
 // BuildPURL constructs a [Package URL] for the given ecosystem, name, and version.
-// It formats the PURL according to the Package URL specification.
+// It formats the PURL according to the Package URL specification, which
+// leaves the version out when it is not known.
 func BuildPURL(ecosystem, name, version string) string {
+	purl := buildPURL(ecosystem, name, version)
+	if version == "" {
+		purl = strings.TrimSuffix(purl, "@")
+	}
+	return purl
+}
+
+func buildPURL(ecosystem, name, version string) string {
 	switch strings.ToLower(ecosystem) {
 	case "go":
 		return fmt.Sprintf("pkg:golang/%s@%s", name, version)

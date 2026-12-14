@@ -56,7 +56,27 @@ type Metadata struct {
 	Tools []Tool `json:"tools"`
 	// Component is the top-level component this BOM describes.
 	Component *Component `json:"component,omitempty"`
+	// Properties record facts about the scan itself, such as each reason it
+	// is incomplete (PropertyDegraded).
+	Properties []Property `json:"properties,omitempty"`
 }
+
+// Property names EUProvGuard writes on the document and its components.
+const (
+	// PropertyDegraded is one reason the scan is incomplete.
+	PropertyDegraded = "euprovguard:scan:degraded"
+	// PropertyConstraint is the requirement a manifest declares when it is
+	// not one exact version.
+	PropertyConstraint = "euprovguard:version:constraint"
+	// PropertyResolved is "false" on a component whose version nothing
+	// resolved: it was not matched against advisories.
+	PropertyResolved = "euprovguard:version:resolved"
+	// PropertySource says where the version comes from: "lockfile" or
+	// "manifest".
+	PropertySource = "euprovguard:version:source"
+	// PropertyLocal is "true" on a package of the project itself.
+	PropertyLocal = "euprovguard:component:local"
+)
 
 // Tool describes a software tool used to produce the BOM.
 type Tool struct {
@@ -84,6 +104,30 @@ type Component struct {
 	Licenses []LicenseChoice `json:"licenses,omitempty"`
 	// Scope is "required" or "optional".
 	Scope string `json:"scope,omitempty"`
+	// Properties say how the version was found; see PropertyConstraint.
+	Properties []Property `json:"properties,omitempty"`
+}
+
+// Unresolved reports whether nothing resolved the component's version, so it
+// was not matched against advisories.
+func (c Component) Unresolved() bool {
+	for _, property := range c.Properties {
+		if property.Name == PropertyResolved && property.Value == "false" {
+			return true
+		}
+	}
+	return false
+}
+
+// Degraded returns the reasons recorded for an incomplete scan.
+func (b *BOM) Degraded() []string {
+	var reasons []string
+	for _, property := range b.Metadata.Properties {
+		if property.Name == PropertyDegraded {
+			reasons = append(reasons, property.Value)
+		}
+	}
+	return reasons
 }
 
 // LicenseChoice wraps a single license expression for [CycloneDX].
@@ -218,11 +262,33 @@ func Generate(deps []scanner.Dependency, opts GeneratorOptions) *BOM {
 				{License: License{ID: dep.License}},
 			}
 		}
+		comp.Properties = versionProperties(dep)
 		bom.Components = append(bom.Components, comp)
 	}
 
 	log.Printf("[INFO] BOM generated: %d components, serial=%s", len(bom.Components), bom.SerialNumber)
 	return bom
+}
+
+// versionProperties records where a component's version comes from, so a
+// reader can tell a resolved version from a declared range.
+func versionProperties(dep scanner.Dependency) []Property {
+	var properties []Property
+	switch {
+	case dep.Locked:
+		properties = append(properties, Property{Name: PropertySource, Value: "lockfile"})
+	case dep.Version != "":
+		properties = append(properties, Property{Name: PropertySource, Value: "manifest"})
+	}
+	if dep.Constraint != "" {
+		properties = append(properties, Property{Name: PropertyConstraint, Value: dep.Constraint})
+	}
+	if dep.Local {
+		properties = append(properties, Property{Name: PropertyLocal, Value: "true"})
+	} else if dep.Version == "" {
+		properties = append(properties, Property{Name: PropertyResolved, Value: "false"})
+	}
+	return properties
 }
 
 // AddVulnerability appends a CVE finding to the BOM vulnerability list.

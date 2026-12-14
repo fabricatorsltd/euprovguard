@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
 	"strings"
 )
 
@@ -68,25 +69,30 @@ func ParseCargoToml(path string) ([]Dependency, error) {
 		name := strings.TrimSpace(line[:eqIdx])
 		rest := strings.TrimSpace(line[eqIdx+1:])
 
-		version := ""
+		spec, local := "", false
 		if strings.HasPrefix(rest, "\"") {
 			// Simple string version
-			version = strings.Trim(rest, "\"")
+			spec = strings.Trim(rest, "\"")
 		} else if strings.HasPrefix(rest, "{") {
-			// Inline table: extract version = "..."
-			version = extractInlineVersion(rest)
+			// Inline table: extract version = "..."; a path dependency is
+			// a crate of the project itself.
+			spec = extractInlineVersion(rest)
+			local = inlinePath.MatchString(rest)
 		}
+		version, constraint := cargoRequirement(spec)
 
 		if name == "" {
 			continue
 		}
 
 		dep := Dependency{
-			Name:      name,
-			Version:   version,
-			Ecosystem: "cargo",
-			Direct:    !isDev,
-			Dev:       isDev,
+			Name:       name,
+			Version:    version,
+			Constraint: constraint,
+			Local:      local,
+			Ecosystem:  "cargo",
+			Direct:     true,
+			Dev:        isDev,
 		}
 		dep.PURL = BuildPURL("cargo", dep.Name, dep.Version)
 		deps = append(deps, dep)
@@ -123,6 +129,7 @@ func ParseCargoLock(path string) ([]Dependency, error) {
 			Name:      curName,
 			Version:   curVer,
 			Ecosystem: "cargo",
+			Locked:    true,
 			// Direct flag will be set by mergeDeps for entries also in Cargo.toml.
 			Direct: false,
 		}
@@ -154,6 +161,10 @@ func ParseCargoLock(path string) ([]Dependency, error) {
 	log.Printf("[INFO] ParseCargoLock %s: %d deps", path, len(deps))
 	return deps, nil
 }
+
+// inlinePath matches the path key of an inline table, which points a
+// dependency at a directory of the project.
+var inlinePath = regexp.MustCompile(`[{,]\s*path\s*=`)
 
 // extractInlineVersion parses a version value from a Cargo inline table string.
 // Example input: `{ version = "1.0", features = ["serde"] }`. Returns the version string or empty string if not found.

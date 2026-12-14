@@ -200,31 +200,31 @@ func runGenerate(cfg Config) int {
 		}
 	}
 
+	sastMeta := report.SASTMetadata{
+		Enabled:        cfg.EnableSAST,
+		RulesCount:     len(scanner.GetEmbeddedRules()),
+		CatalogVersion: "CWE-4.15 (OWASP CRS latest for deployment hints)",
+		SeverityFilter: "CRITICAL, HIGH",
+		FindingsCount:  len(sastFindings),
+	}
+	rd := report.ReportData{
+		ProjectName:    cfg.ProjectName,
+		ProjectVersion: cfg.ProjectVersion,
+		ToolVersion:    Version,
+		BOM:            bom,
+		Findings:       findings,
+		SeverityCounts: result.SeverityCounts,
+		Signed:         signed,
+		SignedAt:       signedAt,
+		TSAPresent:     tsaPresent,
+		EuvdSnapshot:   euvdSnap,
+		LiveMode:       true,
+		SASTFindings:   sastFindings,
+		SuppressedSAST: result.SuppressedSAST,
+		SASTMetadata:   sastMeta,
+		Hints:          result.Hints,
+	}
 	if cfg.ReportPath != "" {
-		sastMeta := report.SASTMetadata{
-			Enabled:        cfg.EnableSAST,
-			RulesCount:     len(scanner.GetEmbeddedRules()),
-			CatalogVersion: "CWE-4.15 + OWASP CRS latest",
-			SeverityFilter: "CRITICAL, HIGH",
-			FindingsCount:  len(sastFindings),
-		}
-
-		rd := report.ReportData{
-			ProjectName:    cfg.ProjectName,
-			ProjectVersion: cfg.ProjectVersion,
-			ToolVersion:    Version,
-			BOM:            bom,
-			Findings:       findings,
-			SeverityCounts: result.SeverityCounts,
-			Signed:         signed,
-			SignedAt:       signedAt,
-			TSAPresent:     tsaPresent,
-			EuvdSnapshot:   euvdSnap,
-			LiveMode:       true,
-			SASTFindings:   sastFindings,
-			SuppressedSAST: result.SuppressedSAST,
-			SASTMetadata:   sastMeta,
-		}
 		if err := report.WriteHTMLReport(rd, cfg.ReportPath); err != nil {
 			log.Printf("[WARN] HTML report failed: %v", err)
 		}
@@ -232,8 +232,7 @@ func runGenerate(cfg Config) int {
 
 	// 8. Generate plain-text report if requested.
 	if cfg.TextReportPath != "" {
-		if err := report.WriteTextReport(bom, findings,
-			cfg.ProjectName, cfg.ProjectVersion, Version, signed, euvdSnap, cfg.TextReportPath); err != nil {
+		if err := report.WriteTextReportData(rd, cfg.TextReportPath); err != nil {
 			log.Printf("[WARN] Text report failed: %v", err)
 		}
 	}

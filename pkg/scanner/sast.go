@@ -19,7 +19,14 @@ type SASTRule struct {
 	Severity    string
 	CWEs        []int
 	Extensions  []string // e.g., ".go", ".c", ".sh", or "*" for all
-	Pattern     *regexp.Regexp
+	// Files names whole files the rule applies to whatever their
+	// extension, such as "Dockerfile".
+	Files   []string
+	Pattern *regexp.Regexp
+	// Hint marks a rule whose matches are configuration and deployment
+	// hints rather than code findings: they are reported apart, whatever
+	// their severity, and never gate a build.
+	Hint bool
 	// Accept, when set, decides whether one match of Pattern is a finding.
 	// match holds the submatch indexes of that match in line, and local
 	// names the functions the file defines or imports itself.
@@ -41,6 +48,8 @@ type Finding struct {
 	// Suppressed is the reason given for an accepted finding, empty for an
 	// open one.
 	Suppressed string
+	// Hint marks a match of a hint rule; see SASTRule.Hint.
+	Hint bool
 }
 
 // RunSAST scans the root directory for security vulnerabilities.
@@ -62,6 +71,7 @@ func ScanSAST(root string, workers int, extraRules []SASTRule, baseline []Suppre
 	}
 
 	extRules := make(map[string][]SASTRule)
+	fileRules := make(map[string][]SASTRule)
 	var anyRules []SASTRule
 	for _, r := range rules {
 		for _, ext := range r.Extensions {
@@ -70,6 +80,9 @@ func ScanSAST(root string, workers int, extraRules []SASTRule, baseline []Suppre
 			} else {
 				extRules[ext] = append(extRules[ext], r)
 			}
+		}
+		for _, name := range r.Files {
+			fileRules[name] = append(fileRules[name], r)
 		}
 	}
 
@@ -100,8 +113,8 @@ func ScanSAST(root string, workers int, extraRules []SASTRule, baseline []Suppre
 			return nil
 		}
 
-		// Skip hidden files
-		if strings.HasPrefix(name, ".") {
+		// Skip hidden files, unless a rule names the file itself
+		if strings.HasPrefix(name, ".") && len(fileRules[name]) == 0 {
 			return nil
 		}
 
@@ -124,7 +137,7 @@ func ScanSAST(root string, workers int, extraRules []SASTRule, baseline []Suppre
 			}
 		}
 
-		if len(extRules[ext]) > 0 {
+		if len(extRules[ext]) > 0 || len(fileRules[name]) > 0 {
 			files = append(files, path)
 		}
 		return nil
@@ -159,6 +172,10 @@ func ScanSAST(root string, workers int, extraRules []SASTRule, baseline []Suppre
 				ext := filepath.Ext(path)
 				activeRules := append([]SASTRule{}, anyRules...)
 				activeRules = append(activeRules, extRules[ext]...)
+				activeRules = append(activeRules, fileRules[filepath.Base(path)]...)
+				if packageFiles[filepath.Base(path)] {
+					activeRules = withoutHints(activeRules)
+				}
 
 				if len(activeRules) == 0 {
 					continue
@@ -201,6 +218,17 @@ func ScanSAST(root string, workers int, extraRules []SASTRule, baseline []Suppre
 		log.Printf("[INFO] SAST: %d findings suppressed", len(suppressed))
 	}
 	return findings, suppressed
+}
+
+// withoutHints drops the hint rules from rules.
+func withoutHints(rules []SASTRule) []SASTRule {
+	kept := rules[:0]
+	for _, rule := range rules {
+		if !rule.Hint {
+			kept = append(kept, rule)
+		}
+	}
+	return kept
 }
 
 // sortFindings orders findings by file, line and rule, so that two scans of
@@ -246,15 +274,21 @@ func scanFile(path string, rules []SASTRule) []Finding {
 		}
 
 		for _, rule := range rules {
-			// Only report CRITICAL and HIGH severity to avoid false positive noise
-			if rule.Severity != "critical" && rule.Severity != "high" {
+			// Only report CRITICAL and HIGH severity to avoid false positive
+			// noise; hints are reported apart and are not filtered.
+			if !rule.Hint && rule.Severity != "critical" && rule.Severity != "high" {
 				continue
 			}
 			if !ruleMatches(rule, line, local) {
 				continue
 			}
+			tool := "EUProvGuard-Native-SAST"
+			if rule.Hint {
+				tool = "OWASP CRS"
+			}
 			finding := Finding{
-				ToolName:    "EUProvGuard-Native-SAST",
+				ToolName:    tool,
+				Hint:        rule.Hint,
 				RuleID:      rule.ID,
 				Description: rule.Name + ": " + rule.Description,
 				File:        path,

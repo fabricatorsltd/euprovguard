@@ -80,6 +80,10 @@ type Result struct {
 	SuppressedSAST []scanner.Finding
 	// UnusedSuppressions are baseline entries that matched no finding.
 	UnusedSuppressions []scanner.Suppression
+	// Hints are OWASP CRS matches in configuration and deployment files.
+	// They point a reviewer at something worth a look, are not code
+	// vulnerabilities, and are not counted by Total.
+	Hints []scanner.Finding
 	// SeverityCounts summarises Vulnerabilities by severity name.
 	SeverityCounts map[string]int
 	// EUVD is the ENISA snapshot used, when the query succeeded.
@@ -144,14 +148,18 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		warnf("%s", message)
 	}
 
-	// 1. Discover and parse every manifest under the root.
+	// 1. Discover and parse every manifest under the root. A manifest that
+	// could not be read, or a root with none, leaves the inventory short.
 	raw, warnings := scanAll(root, opts.Workers)
 	for _, warning := range warnings {
-		warnf("scanner %s", warning)
+		degrade("scanner %s", warning)
 	}
 	result.RawDependencies = len(raw)
-	result.Dependencies = mergeDependencies(raw)
+	result.Dependencies = mergeDependencies(resolveVersions(raw))
 	logf("Total dependencies found: %d (merged from %d raw entries)", len(result.Dependencies), len(raw))
+	if reason := unresolvedReason(result.Dependencies); reason != "" {
+		degrade("%s", reason)
+	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -162,13 +170,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		degrade("offline mode: vulnerabilities were not matched, so an empty finding list means nothing")
 	} else {
 		logf("Vulnerability mode: OSV.dev + EUVD live queries (CRA Annex I compliant)")
-		findings, snapshot, err := vuln.MatchLive(toVulnerabilityDeps(result.Dependencies))
+		findings, snapshot, err := vuln.MatchLive(matchableDeps(result.Dependencies))
 		if err != nil {
-			degrade("OSV/EUVD query failed: %v - proceeding with no CVE findings", err)
-		} else {
-			result.Vulnerabilities = findings
-			result.EUVD = &snapshot
+			degrade("OSV/EUVD query failed: %v", err)
 		}
+		result.Vulnerabilities = findings
+		result.EUVD = &snapshot
 	}
 	logf("CVE findings: %d", len(result.Vulnerabilities))
 	result.SeverityCounts = severityCounts(result.Vulnerabilities)
@@ -196,7 +203,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			} else {
 				extraRules = scanner.ParseCRSRules(crsDir)
 				result.Provenance = append(result.Provenance, sbom.CatalogInfo{
-					Name:      "OWASP CRS",
+					Name:      "OWASP CRS (deployment hints)",
 					Version:   "latest",
 					Date:      time.Now().Format("2006-01-02"),
 					Signature: "verified-via-atom-feed",
@@ -224,7 +231,19 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			}
 			baseline = loaded
 		}
-		result.SAST, result.SuppressedSAST = scanner.ScanSAST(root, opts.Workers, extraRules, baseline)
+		findings, suppressed := scanner.ScanSAST(root, opts.Workers, extraRules, baseline)
+		for _, finding := range findings {
+			if finding.Hint {
+				result.Hints = append(result.Hints, finding)
+			} else {
+				result.SAST = append(result.SAST, finding)
+			}
+		}
+		for _, finding := range suppressed {
+			if !finding.Hint {
+				result.SuppressedSAST = append(result.SuppressedSAST, finding)
+			}
+		}
 		result.UnusedSuppressions = scanner.UnusedSuppressions(baseline, result.SuppressedSAST)
 		for _, entry := range result.UnusedSuppressions {
 			warnf("unused SAST suppression: %s %s: %s", entry.Rule, entry.File, entry.Line)
@@ -238,13 +257,17 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		ToolVersion:    opts.ToolVersion,
 	})
 	result.BOM.Provenance = result.Provenance
+	for _, reason := range result.Degraded {
+		result.BOM.Metadata.Properties = append(result.BOM.Metadata.Properties,
+			sbom.Property{Name: sbom.PropertyDegraded, Value: reason})
+	}
 	attachFindings(result)
 	return result, nil
 }
 
 func attachFindings(result *Result) {
 	for _, finding := range result.Vulnerabilities {
-		index := findComponentIndex(result.BOM, finding.Component, finding.CVE.Package)
+		index := findComponentIndex(result.BOM, finding.Component, finding.Version)
 		if index < 0 {
 			index = 0
 		}
@@ -312,25 +335,103 @@ func fetchCWECatalogue() (*sbom.CatalogInfo, error) {
 	}, nil
 }
 
+// packageKey identifies a package across the manifests of one ecosystem.
+type packageKey struct{ ecosystem, name string }
+
+func keyOf(dep scanner.Dependency) packageKey {
+	name := strings.ToLower(dep.Name)
+	if strings.EqualFold(dep.Ecosystem, "pypi") {
+		name = strings.NewReplacer("_", "-", ".", "-").Replace(name)
+	}
+	return packageKey{ecosystem: strings.ToLower(dep.Ecosystem), name: name}
+}
+
+// resolveVersions applies what the lock files resolved. A manifest declares a
+// requirement and a lock file says what satisfies it, so for every package a
+// lock file resolved the manifest entries are dropped, and their claim that
+// the package is a direct dependency passes to the locked entries.
+func resolveVersions(deps []scanner.Dependency) []scanner.Dependency {
+	locked := make(map[packageKey]bool)
+	direct := make(map[packageKey]bool)
+	for _, dep := range deps {
+		switch {
+		case dep.Locked && dep.Version != "":
+			locked[keyOf(dep)] = true
+		case !dep.Locked && dep.Direct:
+			direct[keyOf(dep)] = true
+		}
+	}
+
+	resolved := make([]scanner.Dependency, 0, len(deps))
+	for _, dep := range deps {
+		key := keyOf(dep)
+		if !dep.Locked && !dep.Local && locked[key] {
+			continue
+		}
+		if dep.Locked && direct[key] {
+			dep.Direct = true
+		}
+		resolved = append(resolved, dep)
+	}
+	return resolved
+}
+
+// unresolvedReason describes the dependencies nothing resolved to one version
+// in an ecosystem with advisories. They are listed in the document but never
+// matched, so the scan cannot vouch for them.
+func unresolvedReason(deps []scanner.Dependency) string {
+	var names []string
+	for _, dep := range deps {
+		if dep.Version != "" || dep.Local || !vuln.Supported(dep.Ecosystem) {
+			continue
+		}
+		name := dep.Ecosystem + ":" + dep.Name
+		if dep.Constraint != "" {
+			name += " (" + dep.Constraint + ")"
+		}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	const shown = 10
+	list := strings.Join(names[:min(shown, len(names))], ", ")
+	if len(names) > shown {
+		list += fmt.Sprintf(" and %d more", len(names)-shown)
+	}
+	subject, verb := fmt.Sprintf("%d dependencies have", len(names)), "were"
+	if len(names) == 1 {
+		subject, verb = "1 dependency has", "was"
+	}
+	return fmt.Sprintf("%s no resolved version and %s not matched against advisories; a lock file pins exact versions: %s",
+		subject, verb, list)
+}
+
 // mergeDependencies collapses duplicates reported by several manifests of the
-// same ecosystem. Direct wins over transitive, and runtime wins over dev.
+// same ecosystem. Direct wins over transitive, runtime wins over dev, and a
+// version a lock file confirms stays marked as locked.
 func mergeDependencies(deps []scanner.Dependency) []scanner.Dependency {
-	type key struct{ ecosystem, name, version string }
+	type key struct {
+		packageKey
+		version string
+	}
 
 	seen := make(map[key]int, len(deps))
 	var merged []scanner.Dependency
 	for _, dep := range deps {
-		identity := key{
-			ecosystem: strings.ToLower(dep.Ecosystem),
-			name:      strings.ToLower(dep.Name),
-			version:   dep.Version,
-		}
+		identity := key{packageKey: keyOf(dep), version: dep.Version}
 		if index, exists := seen[identity]; exists {
 			if dep.Direct {
 				merged[index].Direct = true
 			}
 			if !dep.Dev {
 				merged[index].Dev = false
+			}
+			if dep.Locked {
+				merged[index].Locked = true
+			}
+			if merged[index].Constraint == "" {
+				merged[index].Constraint = dep.Constraint
 			}
 			continue
 		}
@@ -348,6 +449,7 @@ var manifests = map[string]string{
 	"package.json":      "npm",
 	"package-lock.json": "npm-lock",
 	"yarn.lock":         "yarn",
+	"pnpm-lock.yaml":    "pnpm-lock",
 	"requirements.txt":  "pypi",
 	"Pipfile":           "pipfile",
 	"Pipfile.lock":      "pipfile-lock",
@@ -365,26 +467,50 @@ var manifests = map[string]string{
 func scanAll(root string, workers int) ([]scanner.Dependency, []string) {
 	type job struct{ ecosystem, path string }
 
-	var jobs []job
-	for file, ecosystem := range manifests {
-		path := filepath.Join(root, file)
-		if _, err := os.Stat(path); err == nil {
+	var (
+		jobs     []job
+		warnings []string
+		queued   = make(map[string]bool)
+	)
+	add := func(ecosystem, path string) {
+		if queued[path] {
+			return
+		}
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			queued[path] = true
 			jobs = append(jobs, job{ecosystem: ecosystem, path: path})
 		}
 	}
-	projects, _ := filepath.Glob(filepath.Join(root, "*.csproj"))
+	for file, ecosystem := range manifests {
+		add(ecosystem, filepath.Join(root, file))
+	}
+
+	// A .NET solution keeps its projects in subdirectories, each with its
+	// own lock file when locking is on.
+	projects, err := scanner.FindDotNetProjects(root)
+	if err != nil {
+		warnings = append(warnings, err.Error())
+	}
 	for _, path := range projects {
-		jobs = append(jobs, job{ecosystem: "csproj", path: path})
+		add("csproj", path)
+		add("packages.lock.json", filepath.Join(filepath.Dir(path), "packages.lock.json"))
 	}
 	for _, file := range []string{"packages.config", "packages.lock.json"} {
-		path := filepath.Join(root, file)
-		if _, err := os.Stat(path); err == nil {
-			jobs = append(jobs, job{ecosystem: file, path: path})
-		}
+		add(file, filepath.Join(root, file))
+	}
+
+	// Workspace members declare their own dependencies; the lock file at
+	// the root resolves them.
+	members, err := scanner.FindNPMWorkspaces(root)
+	if err != nil {
+		warnings = append(warnings, err.Error())
+	}
+	for _, member := range members {
+		add("npm", filepath.Join(member.Dir, "package.json"))
 	}
 
 	if len(jobs) == 0 {
-		return nil, []string{fmt.Sprintf("no recognised manifest found in %s", root)}
+		return nil, append(warnings, fmt.Sprintf("no recognised manifest found in %s", root))
 	}
 	if workers > len(jobs) {
 		workers = len(jobs)
@@ -397,10 +523,9 @@ func scanAll(root string, workers int) ([]scanner.Dependency, []string) {
 	close(queue)
 
 	var (
-		mutex    sync.Mutex
-		found    []scanner.Dependency
-		warnings []string
-		group    sync.WaitGroup
+		mutex sync.Mutex
+		found []scanner.Dependency
+		group sync.WaitGroup
 	)
 	for worker := 0; worker < workers; worker++ {
 		group.Add(1)
@@ -419,7 +544,28 @@ func scanAll(root string, workers int) ([]scanner.Dependency, []string) {
 		}()
 	}
 	group.Wait()
-	return found, warnings
+	return linkWorkspaces(found, members), warnings
+}
+
+// linkWorkspaces gives a dependency on a workspace member that member's
+// version: it is the project's own code, resolved in place.
+func linkWorkspaces(deps []scanner.Dependency, members []scanner.Workspace) []scanner.Dependency {
+	versions := make(map[string]string, len(members))
+	for _, member := range members {
+		versions[member.Name] = member.Version
+	}
+	for index, dep := range deps {
+		version, member := versions[dep.Name]
+		if dep.Ecosystem != "npm" || !member || dep.Locked {
+			continue
+		}
+		if dep.Local || strings.HasPrefix(dep.Constraint, "workspace:") || dep.Version == "" {
+			deps[index].Local = true
+			deps[index].Version = version
+			deps[index].PURL = scanner.BuildPURL("npm", dep.Name, version)
+		}
+	}
+	return deps
 }
 
 // ScanManifest parses one manifest with the parser for its ecosystem. It is
@@ -438,6 +584,8 @@ func ScanManifest(ecosystem, path string) ([]scanner.Dependency, error) {
 		return scanner.ParsePackageLockJSON(path)
 	case "yarn":
 		return scanner.ParseYarnLock(path)
+	case "pnpm-lock":
+		return scanner.ParsePnpmLock(path)
 	case "pypi":
 		return scanner.ParseRequirementsTxt(path)
 	case "pipfile":
@@ -467,13 +615,18 @@ func ScanManifest(ecosystem, path string) ([]scanner.Dependency, error) {
 	}
 }
 
-func toVulnerabilityDeps(deps []scanner.Dependency) []vuln.Dependency {
-	converted := make([]vuln.Dependency, len(deps))
-	for index, dep := range deps {
-		converted[index] = vuln.Dependency{
+// matchableDeps converts the dependencies that name one exact version in an
+// ecosystem with advisories. The project's own packages are left out.
+func matchableDeps(deps []scanner.Dependency) []vuln.Dependency {
+	var converted []vuln.Dependency
+	for _, dep := range deps {
+		candidate := vuln.Dependency{
 			Name:      dep.Name,
 			Version:   dep.Version,
 			Ecosystem: dep.Ecosystem,
+		}
+		if !dep.Local && vuln.Matchable(candidate) {
+			converted = append(converted, candidate)
 		}
 	}
 	return converted

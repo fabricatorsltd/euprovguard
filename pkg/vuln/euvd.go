@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -280,8 +281,15 @@ func EnrichFromEUVD(dep Dependency, cveID string) (CVEEntry, bool) {
 	}, true
 }
 
+// MATCH_WORKERS bounds the dependencies queried at the same time. A lock file
+// lists the whole tree, so querying one dependency at a time does not scale.
+const MATCH_WORKERS = 8
+
 // MatchLive discovers and enriches vulnerabilities using OSV.dev and EUVD.
 // It matches packages via OSV and enriches findings with EUVD metadata.
+// Findings come back in the order of deps. A dependency whose OSV query
+// failed was not matched: the findings of the others are still returned,
+// with an error naming what is missing, because the result is incomplete.
 func MatchLive(deps []Dependency) ([]Finding, EuvdSnapshot, error) {
 	snap, err := GetSnapshot()
 	if err != nil {
@@ -292,17 +300,45 @@ func MatchLive(deps []Dependency) ([]Finding, EuvdSnapshot, error) {
 		}
 	}
 
+	type outcome struct {
+		vulns []osvVuln
+		err   error
+	}
+	outcomes := make([]outcome, len(deps))
+	enriched := newEnrichmentCache()
+	queue := make(chan int)
+	var group sync.WaitGroup
+	for worker := 0; worker < min(MATCH_WORKERS, len(deps)); worker++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for index := range queue {
+				vulns, err := QueryOSV(deps[index])
+				outcomes[index] = outcome{vulns: vulns, err: err}
+				for _, osv := range vulns {
+					enriched.lookup(deps[index], ExtractCVEFromOSV(osv))
+				}
+			}
+		}()
+	}
+	for index := range deps {
+		queue <- index
+	}
+	close(queue)
+	group.Wait()
+
 	// seen key: "<depName>|<version>|<cveID>" - dedup per (component version, vulnerability)
 	seen := make(map[string]bool)
 	var findings []Finding
+	var failed []string
 
-	for _, dep := range deps {
-		vulns, err := QueryOSV(dep)
-		if err != nil {
+	for index, dep := range deps {
+		if err := outcomes[index].err; err != nil {
 			log.Printf("[WARN] OSV query %q: %v", dep.Name, err)
+			failed = append(failed, dep.Name+"@"+dep.Version)
 			continue
 		}
-		for _, osv := range vulns {
+		for _, osv := range outcomes[index].vulns {
 			cveID := ExtractCVEFromOSV(osv)
 			key := dep.Name + "|" + dep.Version + "|" + cveID
 			if seen[key] {
@@ -311,7 +347,7 @@ func MatchLive(deps []Dependency) ([]Finding, EuvdSnapshot, error) {
 			seen[key] = true
 
 			// Enrich with EUVD for CRA-compliant EU identifier.
-			entry, inEUVD := EnrichFromEUVD(dep, cveID)
+			entry, inEUVD := enriched.lookup(dep, cveID)
 			if !inEUVD {
 				// CVE not yet in EUVD - report OSV-only finding.
 				score := osvSeverityToFloat(osv.DatabaseSpecific.Severity)
@@ -326,6 +362,8 @@ func MatchLive(deps []Dependency) ([]Finding, EuvdSnapshot, error) {
 				}
 			}
 
+			entry.FixedVersion = fixedVersion(osv, dep)
+
 			findings = append(findings, Finding{
 				CVE:       entry,
 				Component: dep.Name,
@@ -338,5 +376,43 @@ func MatchLive(deps []Dependency) ([]Finding, EuvdSnapshot, error) {
 	}
 
 	log.Printf("[INFO] Live scan: %d findings, latest EUVD=%s", len(findings), snap.LastEuvdId)
+	if len(failed) > 0 {
+		return findings, snap, fmt.Errorf("vuln.MatchLive: OSV could not be queried for %d of %d dependencies, which were not matched: %s",
+			len(failed), len(deps), strings.Join(failed, ", "))
+	}
 	return findings, snap, nil
+}
+
+// enrichmentCache asks EUVD about each CVE once, however many dependencies
+// or workers report it.
+type enrichmentCache struct {
+	mutex   sync.Mutex
+	entries map[string]*enrichment
+}
+
+type enrichment struct {
+	once  sync.Once
+	entry CVEEntry
+	found bool
+}
+
+func newEnrichmentCache() *enrichmentCache {
+	return &enrichmentCache{entries: make(map[string]*enrichment)}
+}
+
+// lookup returns the EUVD entry of cveID with Package set for dep.
+func (c *enrichmentCache) lookup(dep Dependency, cveID string) (CVEEntry, bool) {
+	c.mutex.Lock()
+	slot, ok := c.entries[cveID]
+	if !ok {
+		slot = &enrichment{}
+		c.entries[cveID] = slot
+	}
+	c.mutex.Unlock()
+	slot.once.Do(func() {
+		slot.entry, slot.found = EnrichFromEUVD(dep, cveID)
+	})
+	entry := slot.entry
+	entry.Package = strings.ToLower(dep.Name)
+	return entry, slot.found
 }

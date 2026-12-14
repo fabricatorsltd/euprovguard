@@ -45,16 +45,17 @@ func ParseRequirementsTxt(path string) ([]Dependency, error) {
 			line = strings.TrimSpace(line[:idx])
 		}
 
-		name, version := splitPythonSpec(line)
+		name, version, constraint := splitPythonSpec(line)
 		if name == "" {
 			continue
 		}
 
 		dep := Dependency{
-			Name:      name,
-			Version:   version,
-			Ecosystem: "pypi",
-			Direct:    true,
+			Name:       name,
+			Version:    version,
+			Constraint: constraint,
+			Ecosystem:  "pypi",
+			Direct:     true,
 		}
 		dep.PURL = BuildPURL("pypi", dep.Name, dep.Version)
 		deps = append(deps, dep)
@@ -111,21 +112,21 @@ func ParsePipfile(path string) ([]Dependency, error) {
 			continue
 		}
 		name := strings.TrimSpace(line[:eqIdx])
-		rest := strings.Trim(strings.TrimSpace(line[eqIdx+1:]), "\"*")
-
-		version := ""
-		if rest != "*" && rest != "" {
-			version = strings.TrimLeft(rest, "=~><!^")
+		rest := strings.TrimSpace(line[eqIdx+1:])
+		if strings.HasPrefix(rest, "{") {
+			rest = extractInlineVersion(rest)
 		}
+		version, constraint := pythonRequirement(strings.Trim(rest, "\"'"))
 
 		if name == "" {
 			continue
 		}
 		dep := Dependency{
-			Name:      name,
-			Version:   version,
-			Ecosystem: "pypi",
-			Direct:    true,
+			Name:       name,
+			Version:    version,
+			Constraint: constraint,
+			Ecosystem:  "pypi",
+			Direct:     true,
 		}
 		dep.PURL = BuildPURL("pypi", dep.Name, dep.Version)
 		deps = append(deps, dep)
@@ -139,25 +140,17 @@ func ParsePipfile(path string) ([]Dependency, error) {
 	return deps, nil
 }
 
-// splitPythonSpec splits a requirements.txt line like "requests==2.28.0" into name and version.
-// It handles ==, >=, <=, ~=, != operators and returns the first version token found, or empty if not pinned.
-func splitPythonSpec(spec string) (string, string) {
-	// Operators in preference order for version extraction
-	operators := []string{"==", "~=", ">=", "<=", "!=", ">", "<"}
-	for _, op := range operators {
-		if idx := strings.Index(spec, op); idx >= 0 {
-			name := strings.TrimSpace(spec[:idx])
-			// Take first version constraint value
-			rest := strings.TrimSpace(spec[idx+len(op):])
-			// If multiple constraints (e.g. ">=1.0,<2.0") take first
-			if commaIdx := strings.Index(rest, ","); commaIdx >= 0 {
-				rest = rest[:commaIdx]
-			}
-			return name, strings.TrimSpace(rest)
-		}
+// splitPythonSpec splits a requirement such as "requests==2.28.0" into the
+// package name and either the exact version it pins or the constraint it
+// declares. A range such as ">=1.0,<2.0" pins nothing.
+func splitPythonSpec(spec string) (name, version, constraint string) {
+	spec = strings.TrimSpace(spec)
+	cut := strings.IndexAny(spec, "=<>!~ (@")
+	if cut < 0 {
+		return spec, "", ""
 	}
-	// No version specifier - package name only
-	return strings.TrimSpace(spec), ""
+	version, constraint = pythonRequirement(spec[cut:])
+	return strings.TrimSpace(spec[:cut]), version, constraint
 }
 
 // pipfileLock is the JSON structure of a Pipfile.lock file.
@@ -192,6 +185,7 @@ func ParsePipfileLock(path string) ([]Dependency, error) {
 			Name:      name,
 			Version:   ver,
 			Ecosystem: "pypi",
+			Locked:    true,
 			Direct:    false,
 		}
 		dep.PURL = BuildPURL("pypi", dep.Name, dep.Version)
@@ -203,6 +197,7 @@ func ParsePipfileLock(path string) ([]Dependency, error) {
 			Name:      name,
 			Version:   ver,
 			Ecosystem: "pypi",
+			Locked:    true,
 			Direct:    false,
 		}
 		dep.PURL = BuildPURL("pypi", dep.Name, dep.Version)
@@ -236,6 +231,7 @@ func ParsePoetryLock(path string) ([]Dependency, error) {
 			Name:      curName,
 			Version:   curVer,
 			Ecosystem: "pypi",
+			Locked:    true,
 			Direct:    false,
 		}
 		dep.PURL = BuildPURL("pypi", dep.Name, dep.Version)
@@ -319,9 +315,9 @@ func ParsePyprojectToml(path string) ([]Dependency, error) {
 				inner := strings.Trim(after, "[]")
 				for _, item := range strings.Split(inner, ",") {
 					item = strings.Trim(strings.TrimSpace(item), "\"'")
-					name, ver := splitPythonSpec(item)
+					name, ver, constraint := splitPythonSpec(item)
 					if name != "" {
-						dep := Dependency{Name: name, Version: ver, Ecosystem: "pypi", Direct: true}
+						dep := Dependency{Name: name, Version: ver, Constraint: constraint, Ecosystem: "pypi", Direct: true}
 						dep.PURL = BuildPURL("pypi", dep.Name, dep.Version)
 						deps = append(deps, dep)
 					}
@@ -341,9 +337,9 @@ func ParsePyprojectToml(path string) ([]Dependency, error) {
 				inProjectDeps = false
 			}
 			item := strings.Trim(line, "\",]")
-			name, ver := splitPythonSpec(item)
+			name, ver, constraint := splitPythonSpec(item)
 			if name != "" {
-				dep := Dependency{Name: name, Version: ver, Ecosystem: "pypi", Direct: true}
+				dep := Dependency{Name: name, Version: ver, Constraint: constraint, Ecosystem: "pypi", Direct: true}
 				dep.PURL = BuildPURL("pypi", dep.Name, dep.Version)
 				deps = append(deps, dep)
 			}
@@ -361,14 +357,14 @@ func ParsePyprojectToml(path string) ([]Dependency, error) {
 				continue
 			}
 			rest := strings.TrimSpace(line[eqIdx+1:])
-			ver := ""
-			if strings.HasPrefix(rest, "\"") {
-				ver = strings.Trim(rest, "\"")
-				ver = strings.TrimLeft(ver, "^~>=<!*")
-			} else if strings.HasPrefix(rest, "{") {
-				ver = extractInlineVersion(rest)
+			local := false
+			if strings.HasPrefix(rest, "{") {
+				// A path dependency is a package of the project itself.
+				local = inlinePath.MatchString(rest)
+				rest = extractInlineVersion(rest)
 			}
-			dep := Dependency{Name: name, Version: ver, Ecosystem: "pypi", Direct: true}
+			ver, constraint := poetryRequirement(strings.Trim(rest, "\"'"))
+			dep := Dependency{Name: name, Version: ver, Constraint: constraint, Local: local, Ecosystem: "pypi", Direct: true}
 			dep.PURL = BuildPURL("pypi", dep.Name, dep.Version)
 			deps = append(deps, dep)
 		}

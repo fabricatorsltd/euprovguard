@@ -30,8 +30,7 @@ func ParseVcpkgJSON(path string) ([]Dependency, error) {
 
 	var deps []Dependency
 	for _, raw := range manifest.Dependencies {
-		var name string
-		var version string
+		var name, constraint string
 
 		// Try string form: "openssl"
 		var strDep string
@@ -40,12 +39,15 @@ func ParseVcpkgJSON(path string) ([]Dependency, error) {
 		} else {
 			// Try object form: {"name": "openssl", "version": "3.0.0"}
 			var objDep struct {
-				Name    string `json:"name"`
-				Version string `json:"version"`
+				Name string `json:"name"`
+				// vcpkg declares a minimum, never an exact version.
+				Minimum string `json:"version>="`
 			}
 			if json.Unmarshal(raw, &objDep) == nil {
 				name = objDep.Name
-				version = objDep.Version
+				if objDep.Minimum != "" {
+					constraint = ">=" + objDep.Minimum
+				}
 			}
 		}
 
@@ -53,10 +55,10 @@ func ParseVcpkgJSON(path string) ([]Dependency, error) {
 			continue
 		}
 		dep := Dependency{
-			Name:      name,
-			Version:   version,
-			Ecosystem: "vcpkg",
-			Direct:    true,
+			Name:       name,
+			Constraint: constraint,
+			Ecosystem:  "vcpkg",
+			Direct:     true,
 		}
 		dep.PURL = BuildPURL("vcpkg", dep.Name, dep.Version)
 		deps = append(deps, dep)
@@ -94,6 +96,7 @@ func ParseVcpkgLock(path string) ([]Dependency, error) {
 			Name:      name,
 			Version:   pkg.Version,
 			Ecosystem: "vcpkg",
+			Locked:    true,
 			Direct:    false,
 		}
 		dep.PURL = BuildPURL("vcpkg", dep.Name, dep.Version)
@@ -150,19 +153,24 @@ func ParseConanfile(path string) ([]Dependency, error) {
 
 		parts := strings.SplitN(line, "/", 2)
 		name := strings.TrimSpace(parts[0])
-		version := ""
+		version, constraint := "", ""
 		if len(parts) == 2 {
 			version = strings.TrimSpace(parts[1])
+		}
+		// A version range is written in brackets, such as "[>1.0 <2]".
+		if strings.HasPrefix(version, "[") {
+			version, constraint = "", version
 		}
 
 		if name == "" {
 			continue
 		}
 		dep := Dependency{
-			Name:      name,
-			Version:   version,
-			Ecosystem: "conan",
-			Direct:    true,
+			Name:       name,
+			Version:    version,
+			Constraint: constraint,
+			Ecosystem:  "conan",
+			Direct:     true,
 		}
 		dep.PURL = BuildPURL("conan", dep.Name, dep.Version)
 		deps = append(deps, dep)
@@ -242,6 +250,7 @@ func ParseConanLock(path string) ([]Dependency, error) {
 			Name:      name,
 			Version:   version,
 			Ecosystem: "conan",
+			Locked:    true,
 			Direct:    false,
 		}
 		dep.PURL = BuildPURL("conan", dep.Name, dep.Version)
